@@ -1,12 +1,10 @@
 //! Wayland backend: layer-shell overlay with keyboard and pointer tracking.
 //!
-//! Creates a full-screen layer-shell surface for the ring light overlay.
-//! Tracks pointer position for cursor avoidance and captures keyboard
-//! for Escape to exit.
+//! Creates a full-screen layer-shell surface. Exposes raw Wayland handles
+//! for wgpu surface creation. No CPU pixel buffers — GPU renders directly.
 
 use std::collections::VecDeque;
-use std::io::Write;
-use std::os::fd::AsFd;
+use std::ptr::NonNull;
 use std::time::Duration;
 
 use wayland_client::{
@@ -15,32 +13,28 @@ use wayland_client::{
         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_registry, wl_seat,
         wl_shm, wl_shm_pool, wl_surface,
     },
-    Connection, Dispatch, EventQueue, QueueHandle, WEnum,
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 use anyhow::{Context, Result};
+use raw_window_handle::{
+    RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
+};
 
-// Linux evdev key code for Escape.
 const KEY_ESCAPE: u32 = 1;
 
-/// Events emitted by the Wayland backend to the main loop.
+#[allow(dead_code)]
 pub enum OverlayEvent {
-    /// Escape pressed or surface closed by compositor.
     Close,
-    /// Pointer moved to (x, y) in surface-local coordinates.
     CursorMoved(f64, f64),
-    /// Surface (re-)configured with new dimensions.
     Configure(u32, u32),
 }
-
-// ===========================================================================
-// WaylandBackend — public API.
-// ===========================================================================
 
 pub struct WaylandBackend {
     state: WaylandState,
     event_queue: EventQueue<WaylandState>,
+    #[allow(dead_code)]
     queue_handle: QueueHandle<WaylandState>,
 }
 
@@ -73,9 +67,6 @@ impl WaylandBackend {
         if state.compositor.is_none() {
             anyhow::bail!("compositor does not advertise wl_compositor");
         }
-        if state.shm.is_none() {
-            anyhow::bail!("compositor does not advertise wl_shm");
-        }
         if state.layer_shell.is_none() {
             anyhow::bail!(
                 "compositor does not support wlr-layer-shell-unstable-v1. \
@@ -105,10 +96,23 @@ impl WaylandBackend {
         (self.state.screen_w, self.state.screen_h)
     }
 
-    /// Wait up to `timeout` for the next event. Returns `None` on timeout
-    /// or if the surface has been torn down.
+    /// Raw Wayland display handle for wgpu surface creation.
+    pub fn raw_display_handle(&self) -> Result<RawDisplayHandle> {
+        let ptr = self.state.conn.backend().display_ptr() as *mut std::ffi::c_void;
+        let nn = NonNull::new(ptr).context("wl_display pointer is null")?;
+        Ok(RawDisplayHandle::Wayland(WaylandDisplayHandle::new(nn)))
+    }
+
+    /// Raw Wayland surface handle for wgpu surface creation.
+    pub fn raw_window_handle(&self) -> Result<RawWindowHandle> {
+        let surface = self.state.surface.as_ref().context("no wl_surface")?;
+        let ptr = surface.id().as_ptr() as *mut std::ffi::c_void;
+        let nn = NonNull::new(ptr).context("wl_surface pointer is null")?;
+        Ok(RawWindowHandle::Wayland(WaylandWindowHandle::new(nn)))
+    }
+
+    /// Wait up to `timeout` for the next event. Returns `None` on timeout.
     pub fn next_event(&mut self, timeout: Duration) -> Result<Option<OverlayEvent>> {
-        // First drain any already-buffered events.
         if let Some(ev) = self.state.pending_events.pop_front() {
             return Ok(Some(ev));
         }
@@ -116,62 +120,71 @@ impl WaylandBackend {
             return Ok(None);
         }
 
-        // Flush outgoing requests, then poll the fd with a timeout.
         self.event_queue
             .flush()
             .context("flush before poll")?;
 
-        let read_guard = self.event_queue.prepare_read().unwrap();
-        let fd = read_guard.connection_fd();
-        let mut pollfd = [nix::poll::PollFd::new(fd, nix::poll::PollFlags::POLLIN)];
-        let millis = timeout.as_millis().min(u16::MAX as u128) as u16;
-        let n = nix::poll::poll(&mut pollfd, millis).context("poll")?;
-
-        if n > 0 {
-            // Data available — read and dispatch.
-            let _ = read_guard.read();
-        } else {
-            // Timeout — drop the read guard (cancels the read).
-            drop(read_guard);
-            return Ok(None);
-        }
-
+        // Try to dispatch any already-buffered events first.
         self.event_queue
             .dispatch_pending(&mut self.state)
-            .context("dispatch_pending")?;
+            .context("dispatch_pending (pre-poll)")?;
+        if let Some(ev) = self.state.pending_events.pop_front() {
+            // Re-run coalescing below with this event re-queued.
+            self.state.pending_events.push_front(ev);
+        } else {
+            // No pending events — try to read from the fd with a timeout.
+            match self.event_queue.prepare_read() {
+                Some(read_guard) => {
+                    let fd = read_guard.connection_fd();
+                    let mut pollfd =
+                        [nix::poll::PollFd::new(fd, nix::poll::PollFlags::POLLIN)];
+                    let millis = timeout.as_millis().min(u16::MAX as u128) as u16;
+                    let n = nix::poll::poll(&mut pollfd, millis).context("poll")?;
 
-        Ok(self.state.pending_events.pop_front())
-    }
+                    if n > 0 {
+                        let _ = read_guard.read();
+                    } else {
+                        drop(read_guard);
+                        return Ok(None);
+                    }
 
-    /// Copy an ARGB8888 pixel buffer to the overlay surface via wl_shm.
-    pub fn present(&mut self, pixels: &[u8], width: u32, height: u32) -> Result<()> {
-        let shm = self.state.shm.as_ref().context("wl_shm not available")?;
-        let surface = self
-            .state
-            .surface
-            .as_ref()
-            .context("wl_surface not available")?;
+                    self.event_queue
+                        .dispatch_pending(&mut self.state)
+                        .context("dispatch_pending (post-read)")?;
+                }
+                None => {
+                    // Another queue has events buffered — dispatch ours.
+                    self.event_queue
+                        .dispatch_pending(&mut self.state)
+                        .context("dispatch_pending (no-read)")?;
+                }
+            }
+        }
 
-        let stride = width * 4;
-        let mut file = tempfile::tempfile().context("create shm tempfile")?;
-        file.write_all(pixels).context("write pixel buffer")?;
-
-        let pool = shm.create_pool(file.as_fd(), pixels.len() as i32, &self.queue_handle, ());
-        let buffer = pool.create_buffer(
-            0,
-            width as i32,
-            height as i32,
-            stride as i32,
-            wl_shm::Format::Argb8888,
-            &self.queue_handle,
-            (),
-        );
-
-        surface.attach(Some(&buffer), 0, 0);
-        surface.damage_buffer(0, 0, width as i32, height as i32);
-        surface.commit();
-        pool.destroy();
-        Ok(())
+        // Coalesce CursorMoved events.
+        let mut last_cursor: Option<(f64, f64)> = None;
+        let mut first_non_cursor: Option<OverlayEvent> = None;
+        while let Some(ev) = self.state.pending_events.pop_front() {
+            match ev {
+                OverlayEvent::CursorMoved(x, y) => last_cursor = Some((x, y)),
+                other => {
+                    first_non_cursor = Some(other);
+                    break;
+                }
+            }
+        }
+        if let Some(ev) = first_non_cursor {
+            if let Some((x, y)) = last_cursor {
+                self.state
+                    .pending_events
+                    .push_front(OverlayEvent::CursorMoved(x, y));
+            }
+            return Ok(Some(ev));
+        }
+        if let Some((x, y)) = last_cursor {
+            return Ok(Some(OverlayEvent::CursorMoved(x, y)));
+        }
+        Ok(None)
     }
 }
 
@@ -195,6 +208,7 @@ struct WaylandState {
     conn: Connection,
 
     compositor: Option<wl_compositor::WlCompositor>,
+    #[allow(dead_code)]
     shm: Option<wl_shm::WlShm>,
     seat: Option<wl_seat::WlSeat>,
     layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
@@ -221,6 +235,11 @@ impl WaylandState {
             .context("zwlr_layer_shell_v1 not available")?;
 
         let surface = compositor.create_surface(qh, ());
+
+        let input_region = compositor.create_region(qh, ());
+        input_region.add(0, 0, i32::MAX, i32::MAX);
+        surface.set_input_region(Some(&input_region));
+
         let layer_surface = layer_shell.get_layer_surface(
             &surface,
             None,
@@ -347,12 +366,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                 surface_x,
                 surface_y,
                 ..
-            } => {
-                state
-                    .pending_events
-                    .push_back(OverlayEvent::CursorMoved(surface_x, surface_y));
             }
-            wl_pointer::Event::Motion {
+            | wl_pointer::Event::Motion {
                 surface_x,
                 surface_y,
                 ..

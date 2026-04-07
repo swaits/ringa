@@ -1,183 +1,287 @@
-//! Ring light glow rendering.
-//!
-//! The ring is a thick stroke centered on a single rounded rectangle SDF.
-//! This guarantees uniform width everywhere, including at corners.
-//! Glow bleeds outward and inward from the stroke edges.
+//! GPU renderer using wgpu + WGSL fragment shader.
 
-use tiny_skia::Pixmap;
+use anyhow::{Context, Result};
+use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
+use wgpu::util::DeviceExt;
 
-// The rounded rect centerline is inset this far from the screen edge.
-// The visible ring extends RING_HALF_WIDTH on either side of this line.
-const CENTERLINE_INSET: f32 = 80.0;
-// Half the stroke width. Total ring thickness = 2 * RING_HALF_WIDTH.
-const RING_HALF_WIDTH: f32 = 30.0;
-// Corner radius of the centerline rounded rect.
-const CORNER_RADIUS: f32 = 30.0;
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Uniforms {
+    screen_size: [f32; 2],
+    cursor_pos: [f32; 2],
+    outer_inset: f32,
+    outer_corner_radius: f32,
+    ring_width: f32,
+    inner_corner_radius: f32,
+    glow_spread: f32,
+    cursor_avoid_radius: f32,
+    cursor_avoid_falloff: f32,
+    _pad: f32,
+    color: [f32; 3],
+    _pad2: f32,
+}
 
-// Soft glow spread outward and inward from the ring edges.
-const GLOW_SPREAD: f32 = 50.0;
-const RING_ALPHA: f32 = 1.00;
+pub struct GpuRenderer {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipeline: wgpu::RenderPipeline,
+    uniform_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    uniforms: Uniforms,
+}
 
-// Cursor avoidance.
-const CURSOR_AVOID_RADIUS: f32 = 120.0;
-const CURSOR_AVOID_FALLOFF: f32 = 60.0;
+impl GpuRenderer {
+    pub fn new(
+        display_handle: RawDisplayHandle,
+        window_handle: RawWindowHandle,
+        width: u32,
+        height: u32,
+        color: [f32; 3],
+    ) -> Result<Self> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            flags: wgpu::InstanceFlags::empty(),
+            backend_options: Default::default(),
+            memory_budget_thresholds: Default::default(),
+            display: None,
+        });
 
-/// Render the ring light glow into `pixmap`, avoiding the cursor at `(cx, cy)`.
-pub fn render_ring_light(pixmap: &mut Pixmap, cx: f64, cy: f64) {
-    let w = pixmap.width() as f32;
-    let h = pixmap.height() as f32;
-    let cx = cx as f32;
-    let cy = cy as f32;
-    let wi = pixmap.width() as usize;
-    let hi = pixmap.height() as usize;
-
-    let data = pixmap.data_mut();
-    data.fill(0);
-
-    let screen_cx = w / 2.0;
-    let screen_cy = h / 2.0;
-
-    // Single rounded rect centerline.
-    let hw = w / 2.0 - CENTERLINE_INSET;
-    let hh = h / 2.0 - CENTERLINE_INSET;
-
-    // The affected band: from (CENTERLINE_INSET - RING_HALF_WIDTH - GLOW_SPREAD)
-    // to (CENTERLINE_INSET + RING_HALF_WIDTH + GLOW_SPREAD) from each screen edge.
-    let band_start = (CENTERLINE_INSET - RING_HALF_WIDTH - GLOW_SPREAD)
-        .max(0.0)
-        .floor() as usize;
-    let band_end = (CENTERLINE_INSET + RING_HALF_WIDTH + GLOW_SPREAD).ceil() as usize + 1;
-
-    // Top band
-    for py in band_start..band_end.min(hi) {
-        for px in 0..wi {
-            let a = pixel_alpha(px as f32, py as f32, screen_cx, screen_cy, hw, hh, cx, cy);
-            write_pixel(data, py * wi + px, a);
+        let surface = unsafe {
+            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                raw_display_handle: Some(display_handle),
+                raw_window_handle: window_handle,
+            })
         }
+        .context("create wgpu surface")?;
+
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            compatible_surface: Some(&surface),
+            power_preference: wgpu::PowerPreference::LowPower,
+            ..Default::default()
+        }))
+        .context("no compatible GPU adapter")?;
+
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("ringa"),
+                ..Default::default()
+            },
+        ))
+        .context("request GPU device")?;
+
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .find(|f| f.is_srgb())
+            .copied()
+            .or_else(|| caps.formats.first().copied())
+            .context("no supported surface format")?;
+
+        let alpha_mode = if caps
+            .alpha_modes
+            .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
+        {
+            wgpu::CompositeAlphaMode::PreMultiplied
+        } else {
+            caps.alpha_modes
+                .first()
+                .copied()
+                .context("no supported alpha mode")?
+        };
+
+        surface.configure(
+            &device,
+            &wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format,
+                width,
+                height,
+                present_mode: wgpu::PresentMode::Mailbox,
+                desired_maximum_frame_latency: 1,
+                alpha_mode,
+                view_formats: vec![],
+            },
+        );
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ring shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        });
+
+        let uniforms = Uniforms {
+            screen_size: [width as f32, height as f32],
+            cursor_pos: [width as f32 / 2.0, height as f32 / 2.0],
+            outer_inset: 65.0,
+            outer_corner_radius: 36.0,
+            ring_width: 50.0,
+            inner_corner_radius: 100.0,
+            glow_spread: 50.0,
+            cursor_avoid_radius: 300.0,
+            cursor_avoid_falloff: 1500.0,
+            _pad: 0.0,
+            color,
+            _pad2: 0.0,
+        };
+
+        let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("uniforms"),
+            contents: bytemuck::bytes_of(&uniforms),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("uniforms layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("uniforms bind group"),
+            layout: &bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ring pipeline layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ring pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        Ok(Self {
+            surface,
+            device,
+            queue,
+            pipeline,
+            uniform_buffer,
+            bind_group,
+            uniforms,
+        })
     }
 
-    // Bottom band
-    let bottom_start = hi.saturating_sub(band_end);
-    let bottom_end = hi.saturating_sub(band_start);
-    for py in bottom_start..bottom_end.min(hi) {
-        if py < band_end {
-            continue;
-        }
-        for px in 0..wi {
-            let a = pixel_alpha(px as f32, py as f32, screen_cx, screen_cy, hw, hh, cx, cy);
-            write_pixel(data, py * wi + px, a);
-        }
-    }
+    pub fn render(&mut self, cx: f64, cy: f64) -> Result<()> {
+        self.uniforms.cursor_pos = [cx as f32, cy as f32];
+        self.queue
+            .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
 
-    // Left band (between top and bottom)
-    let vert_start = band_end.min(hi);
-    let vert_end = hi.saturating_sub(band_end);
-    for py in vert_start..vert_end {
-        for px in band_start..band_end.min(wi) {
-            let a = pixel_alpha(px as f32, py as f32, screen_cx, screen_cy, hw, hh, cx, cy);
-            write_pixel(data, py * wi + px, a);
-        }
-    }
-
-    // Right band (between top and bottom)
-    let right_start = wi.saturating_sub(band_end);
-    let right_end = wi.saturating_sub(band_start);
-    for py in vert_start..vert_end {
-        for px in right_start..right_end.min(wi) {
-            if px < band_end {
-                continue;
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(tex)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return Ok(())
             }
-            let a = pixel_alpha(px as f32, py as f32, screen_cx, screen_cy, hw, hh, cx, cy);
-            write_pixel(data, py * wi + px, a);
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                anyhow::bail!("surface lost")
+            }
+            _ => anyhow::bail!("unexpected surface texture state"),
+        };
+
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ring encoder"),
+            });
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ring pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.draw(0..3, 0..1);
         }
+
+        self.queue.submit(std::iter::once(encoder.finish()));
+        frame.present();
+        Ok(())
     }
 }
 
-/// Convert a tiny-skia `Pixmap` (premultiplied RGBA) to Wayland's ARGB8888
-/// format (premultiplied BGRA in memory on little-endian).
-pub fn pixmap_to_argb8888(pixmap: &Pixmap, out: &mut [u8]) {
-    let src = pixmap.data();
-    assert_eq!(out.len(), src.len());
-    for (dst, src) in out.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-        dst[0] = src[2]; // B
-        dst[1] = src[1]; // G
-        dst[2] = src[0]; // R
-        dst[3] = src[3]; // A
-    }
-}
+/// Convert color temperature in Kelvin to linear RGB.
+/// Based on Tanner Helland's algorithm.
+pub fn kelvin_to_rgb(kelvin: u32) -> [f32; 3] {
+    let temp = (kelvin as f64 / 100.0).clamp(10.0, 400.0);
 
-// ---- Private helpers --------------------------------------------------------
-
-/// Compute glow alpha for a single pixel using a single rounded rect SDF.
-///
-/// The ring is all pixels where |sdf| <= RING_HALF_WIDTH (a thick stroke).
-/// Glow fades from the ring edges outward/inward over GLOW_SPREAD pixels.
-#[allow(clippy::too_many_arguments)]
-fn pixel_alpha(
-    px: f32,
-    py: f32,
-    scx: f32,
-    scy: f32,
-    hw: f32,
-    hh: f32,
-    cursor_x: f32,
-    cursor_y: f32,
-) -> u8 {
-    // Signed distance to the rounded rect centerline.
-    let sd = rounded_rect_sdf(px, py, scx, scy, hw, hh, CORNER_RADIUS);
-    let abs_sd = sd.abs();
-
-    let glow = if abs_sd <= RING_HALF_WIDTH {
-        // Inside the ring stroke — full brightness.
-        RING_ALPHA
+    let r = if temp <= 66.0 {
+        1.0
     } else {
-        // Distance from the nearest ring edge.
-        let dist = abs_sd - RING_HALF_WIDTH;
-        if dist >= GLOW_SPREAD {
-            return 0;
-        }
-        let t = dist / GLOW_SPREAD;
-        smoothstep(1.0 - t) * RING_ALPHA
+        let r = 329.698727446 * (temp - 60.0).powf(-0.1332047592);
+        (r / 255.0).clamp(0.0, 1.0)
     };
 
-    // Cursor avoidance.
-    let dx = px - cursor_x;
-    let dy = py - cursor_y;
-    let cursor_dist = (dx * dx + dy * dy).sqrt();
-    let cursor_factor =
-        smoothstep(((cursor_dist - CURSOR_AVOID_RADIUS) / CURSOR_AVOID_FALLOFF).clamp(0.0, 1.0));
+    let g = if temp <= 66.0 {
+        let g = 99.4708025861 * temp.ln() - 161.1195681661;
+        (g / 255.0).clamp(0.0, 1.0)
+    } else {
+        let g = 288.1221695283 * (temp - 60.0).powf(-0.0755148492);
+        (g / 255.0).clamp(0.0, 1.0)
+    };
 
-    let alpha = glow * cursor_factor;
-    (alpha * 255.0) as u8
-}
+    let b = if temp >= 66.0 {
+        1.0
+    } else if temp <= 19.0 {
+        0.0
+    } else {
+        let b = 138.5177312231 * (temp - 10.0).ln() - 305.0447927307;
+        (b / 255.0).clamp(0.0, 1.0)
+    };
 
-/// Signed distance field for a rounded rectangle.
-///
-/// Returns negative inside, positive outside, zero on the boundary.
-fn rounded_rect_sdf(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
-    let dx = (px - cx).abs() - (hw - r);
-    let dy = (py - cy).abs() - (hh - r);
-    let outside = dx.max(0.0);
-    let outside_y = dy.max(0.0);
-    let outside_len = (outside * outside + outside_y * outside_y).sqrt();
-    let inside = dx.max(dy).min(0.0);
-    outside_len + inside - r
-}
-
-/// Write a premultiplied white pixel with the given alpha.
-fn write_pixel(data: &mut [u8], idx: usize, alpha: u8) {
-    if alpha == 0 {
-        return;
-    }
-    let offset = idx * 4;
-    data[offset] = alpha;
-    data[offset + 1] = alpha;
-    data[offset + 2] = alpha;
-    data[offset + 3] = alpha;
-}
-
-/// Hermite smoothstep: 3t^2 - 2t^3
-fn smoothstep(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+    [r as f32, g as f32, b as f32]
 }
