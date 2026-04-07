@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.2 (2026-04-07)
+
+### Bug Fixes
+
+- Decouple input passthrough hole from shader cursor avoidance radius
+- Small constant-size input hole (48px) for click passthrough
+- Shader cursor avoidance tracks independently with smooth updates
+
 ## 0.1.1 (2026-04-07)
 
 ### Bug Fixes
