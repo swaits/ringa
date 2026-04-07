@@ -25,9 +25,9 @@ use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
 
-/// Size of the passthrough hole around the cursor. Should be large enough
-/// that normal mouse movement stays within the hole between frames.
-const CURSOR_HOLE_SIZE: i32 = 512;
+/// Size of the passthrough hole around the cursor. Small = more frequent
+/// pointer events = smoother tracking. Clicks land inside this hole.
+const CURSOR_HOLE_SIZE: i32 = 48;
 
 pub enum OverlayEvent {
     Close,
