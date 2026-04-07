@@ -163,7 +163,16 @@ impl WaylandBackend {
                     let mut pollfd =
                         [nix::poll::PollFd::new(fd, nix::poll::PollFlags::POLLIN)];
                     let millis = timeout.as_millis().min(u16::MAX as u128) as u16;
-                    let n = nix::poll::poll(&mut pollfd, millis).context("poll")?;
+                    let n = match nix::poll::poll(&mut pollfd, millis) {
+                        Ok(n) => n,
+                        Err(nix::errno::Errno::EINTR) => {
+                            // Signal interrupted poll — return so the loop
+                            // can check should_exit().
+                            drop(read_guard);
+                            return Ok(None);
+                        }
+                        Err(e) => return Err(e).context("poll"),
+                    };
 
                     if n > 0 {
                         let _ = read_guard.read();
