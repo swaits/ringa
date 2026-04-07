@@ -62,12 +62,10 @@ impl GpuRenderer {
         }))
         .context("no compatible GPU adapter")?;
 
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("ringa"),
-                ..Default::default()
-            },
-        ))
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("ringa"),
+            ..Default::default()
+        }))
         .context("request GPU device")?;
 
         let caps = surface.get_capabilities(&adapter);
@@ -119,7 +117,7 @@ impl GpuRenderer {
             inner_corner_radius: 100.0,
             glow_spread: 50.0,
             cursor_avoid_radius: 300.0,
-            cursor_avoid_falloff: 1500.0,
+            cursor_avoid_falloff: 400.0,
             _pad: 0.0,
             color,
             _pad2: 0.0,
