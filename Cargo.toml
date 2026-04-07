@@ -9,6 +9,7 @@ rust-version = "1.85"
 [dependencies]
 anyhow = "1.0"
 bytemuck = { version = "1", features = ["derive"] }
+niri-ipc = "25.11.0"
 nix = { version = "0.29", features = ["signal", "process", "poll"] }
 pollster = "0.4"
 raw-window-handle = "0.6"

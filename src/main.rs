@@ -37,8 +37,9 @@ fn main() -> Result<()> {
         color,
     )?;
 
-    let mut cursor_x = w as f64 / 2.0;
-    let mut cursor_y = h as f64 / 2.0;
+    // Initial cursor offscreen — will update when pointer enters ring zone.
+    let mut cursor_x = -10000.0_f64;
+    let mut cursor_y = -10000.0_f64;
 
     renderer.render(cursor_x, cursor_y)?;
 
@@ -76,6 +77,9 @@ fn main() -> Result<()> {
             OverlayEvent::CursorMoved(x, y) => {
                 cursor_x = x;
                 cursor_y = y;
+                // Punch a passthrough hole at the new cursor position so
+                // clicks go to the desktop, then re-render the shader.
+                wl.update_cursor_hole(cursor_x, cursor_y)?;
                 dirty = true;
             }
             OverlayEvent::Configure(_, _) => {}
@@ -98,7 +102,7 @@ fn main() -> Result<()> {
 fn parse_color_arg() -> [f32; 3] {
     let arg = match std::env::args().nth(1) {
         Some(a) => a,
-        None => return [1.0, 1.0, 1.0], // pure white
+        None => return [1.0, 1.0, 1.0],
     };
 
     let kelvin = match arg.to_lowercase().as_str() {
@@ -111,9 +115,7 @@ fn parse_color_arg() -> [f32; 3] {
         other => match other.parse::<u32>() {
             Ok(k) if (1000..=40000).contains(&k) => k,
             _ => {
-                eprintln!(
-                    "usage: ringa [white|warm|golden|studio|daylight|cool|<kelvin>]"
-                );
+                eprintln!("usage: ringa [white|warm|golden|studio|daylight|cool|<kelvin>]");
                 std::process::exit(1);
             }
         },
